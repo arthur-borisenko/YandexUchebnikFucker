@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+import asyncio
+import hashlib
 import html
 import json
 import os
@@ -25,9 +27,12 @@ SOLVER_CACHE = {}
 # --- Работа с состоянием на диске ---
 
 def get_session_file(token: str) -> str:
-    # Защита от traversal атаки
-    safe_token = re.sub(r"[^a-zA-Z0-9_-]", "", token)
-    return os.path.join(SESSIONS_DIR, f"{safe_token}.json")
+    # Хэш вместо очистки символов: раньше пустой/«мусорный» токен схлопывался
+    # в общий ".json" файл, а разные токены могли совпасть после очистки.
+    # Имена файлов на диске после этого меняются — старые сессии придётся
+    # залогиниться заново (файлы cookie/сессий в plaintext и так небезопасны).
+    digest = hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+    return os.path.join(SESSIONS_DIR, f"{digest}.json")
 
 
 def load_state(token: str) -> dict:
@@ -55,8 +60,10 @@ def load_state(token: str) -> dict:
 
 def save_state(token: str, state: dict):
     path = get_session_file(token)
-    with open(path, "w", encoding="utf-8") as f:
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, path)
 
 
 def get_solver(token: str, state: dict) -> Optional[YandexUchebnik]:
@@ -239,7 +246,7 @@ def render_shell(content: str, token: str) -> HTMLResponse:
 async def index(response: Response, session_token: Optional[str] = Cookie(None)):
     if not session_token:
         session_token = str(uuid.uuid4())
-        response.set_cookie(key="session_token", value=session_token, httponly=True)
+        response.set_cookie(key="session_token", value=session_token, httponly=True, samesite="lax")
 
     state = load_state(session_token)
     if not state.get("creds"):
@@ -258,7 +265,7 @@ async def index(response: Response, session_token: Optional[str] = Cookie(None))
         </form>
         """
         resp = render_shell(content, session_token)
-        resp.set_cookie(key="session_token", value=session_token, httponly=True)
+        resp.set_cookie(key="session_token", value=session_token, httponly=True, samesite="lax")
         return resp
 
     return RedirectResponse(url="/courses", status_code=303)
@@ -273,14 +280,14 @@ async def do_login(
     token = session_token or str(uuid.uuid4())
     creds = {"login": login.strip(), "code": code.strip()}
     solver = YandexUchebnik(None, None, creds)
-    st, name = solver.get_name()
+    st, name = await asyncio.to_thread(solver.get_name)
     state = load_state(token)
 
     if st != Status.OK:
         state["error"] = f"Ошибка авторизации: {st.name}"
         save_state(token, state)
         resp = RedirectResponse(url="/", status_code=303)
-        resp.set_cookie(key="session_token", value=token, httponly=True)
+        resp.set_cookie(key="session_token", value=token, httponly=True, samesite="lax")
         return resp
 
     state["creds"] = creds
@@ -290,7 +297,7 @@ async def do_login(
     SOLVER_CACHE[token] = solver
 
     resp = RedirectResponse(url="/courses", status_code=303)
-    resp.set_cookie(key="session_token", value=token, httponly=True)
+    resp.set_cookie(key="session_token", value=token, httponly=True, samesite="lax")
     return resp
 
 
@@ -327,7 +334,7 @@ async def courses_page(session_token: Optional[str] = Cookie(None)):
     if not solver:
         return RedirectResponse(url="/", status_code=303)
 
-    st, courses, msg = solver.get_courses()
+    st, courses, msg = await asyncio.to_thread(solver.get_courses)
     if st != Status.OK:
         state["error"] = f"Не удалось загрузить курсы: {msg}"
         save_state(session_token, state)
@@ -351,7 +358,7 @@ async def courses_page(session_token: Optional[str] = Cookie(None)):
     save_state(session_token, state)
 
     options = "".join(
-        f'<option value="{c["id"]}" {"selected" if str(c["id"]) == str(state.get("cid")) else ""}>{c["name"]} (Новых: {c["cnt"]})</option>'
+        f'<option value="{html.escape(str(c["id"]), quote=True)}" {"selected" if str(c["id"]) == str(state.get("cid")) else ""}>{html.escape(str(c["name"]))} (Новых: {html.escape(str(c["cnt"]))})</option>'
         for c in courses
     )
 
@@ -404,7 +411,7 @@ async def assignments_page(session_token: Optional[str] = Cookie(None)):
     if not solver or not cid:
         return RedirectResponse(url="/courses", status_code=303)
 
-    st, assignments, msg = solver.get_lessons(cid)
+    st, assignments, msg = await asyncio.to_thread(solver.get_lessons, cid)
     if st != Status.OK:
         state["error"] = f"Не удалось получить список уроков: {msg}"
         save_state(session_token, state)
@@ -414,12 +421,12 @@ async def assignments_page(session_token: Optional[str] = Cookie(None)):
     save_state(session_token, state)
 
     options = "".join(
-        f'<option value="{a["id"]}" {"selected" if str(a["id"]) == str(state.get("aid")) else ""}>{a["name"]} (Задач: {a["problems"]})</option>'
+        f'<option value="{html.escape(str(a["id"]), quote=True)}" {"selected" if str(a["id"]) == str(state.get("aid")) else ""}>{html.escape(str(a["name"]))} (Задач: {html.escape(str(a["problems"]))})</option>'
         for a in assignments
     )
 
     content = f"""
-    <div class="badge">Курс ID: {cid}</div>
+    <div class="badge">Курс ID: {html.escape(str(cid))}</div>
     <h2>Выбор урока</h2>
     <form method="post" action="/select-assignment">
         <div class="form-row">
@@ -462,6 +469,11 @@ async def manual_ids(
     else:
         cid = cin
         aid = assignment_input.strip() if assignment_input else None
+        if not cid.isdigit() or not (aid or "").isdigit():
+            state = load_state(session_token)
+            state["error"] = "Course ID и Assignment ID должны быть числами или ссылкой на урок"
+            save_state(session_token, state)
+            return RedirectResponse(url="/courses", status_code=303)
 
     state = load_state(session_token)
     if not cid or not aid:
@@ -485,11 +497,11 @@ async def dashboard(session_token: Optional[str] = Cookie(None)):
     if not solver or not state.get("cid") or not state.get("aid"):
         return RedirectResponse(url="/courses", status_code=303)
 
-    st, problems = solver.get_problems()
+    st, problems = await asyncio.to_thread(solver.get_problems)
     problems_count = len(problems) if st == Status.OK else 0
 
     content = f"""
-    <div class="badge">Курс: {state["cid"]} | Урок: {state["aid"]}</div>
+    <div class="badge">Курс: {html.escape(str(state["cid"]))} | Урок: {html.escape(str(state["aid"]))}</div>
     <h2>Задачи урока (Всего: {problems_count})</h2>
 
     <div class="grid-2">
@@ -523,18 +535,27 @@ async def solve_one(idx: int = Form(...), session_token: Optional[str] = Cookie(
     if not solver:
         return RedirectResponse(url="/", status_code=303)
 
-    st, p_type, disp = solver.handle_problem_display_solution(idx)
+    st, p_type, disp = await asyncio.to_thread(
+        solver.handle_problem_display_solution, idx
+    )
     add_log(session_token, f"\n{'='*20} Задача #{idx} ({p_type}) {'='*20}")
 
     if st != Status.OK:
         add_log(session_token, f"Ошибка получения решения: {st.name}")
     elif p_type == "theory":
         add_log(session_token, f"Теория:\n{disp}\nОтмечаем как пройденную...")
-        solver.handle_problem_solution(idx)
-        add_log(session_token, "Успешно просмотрено!")
+        st_th, _, msg_th = await asyncio.to_thread(
+            solver.handle_problem_solution, idx
+        )
+        if st_th == Status.OK:
+            add_log(session_token, "Успешно просмотрено!")
+        else:
+            add_log(session_token, f"Не удалось отметить теорию: {st_th.name}\nОтвет: {msg_th}")
     else:
         add_log(session_token, f"Решение:\n{disp}")
-        st_res, _, msg = solver.handle_problem_solution(idx, fake_timedelta=-1)
+        st_res, _, msg = await asyncio.to_thread(
+            solver.handle_problem_solution, idx, -1
+        )
         add_log(session_token, f"Статус отправки: {st_res.name}\nОтвет: {msg}")
 
     return RedirectResponse(url="/dashboard", status_code=303)
@@ -550,23 +571,32 @@ async def solve_all(timedelta: int = Form(-1), session_token: Optional[str] = Co
     if not solver:
         return RedirectResponse(url="/", status_code=303)
 
-    st, problems = solver.get_problems()
+    st, problems = await asyncio.to_thread(solver.get_problems)
     if st != Status.OK:
         add_log(session_token, f"Ошибка получения списка задач: {st.name}")
         return RedirectResponse(url="/dashboard", status_code=303)
 
     add_log(session_token, f"\n--- Начат пакетный прогон ({len(problems)} задач) ---")
     for i in range(1, len(problems) + 1):
-        st_p, p_type, disp = solver.handle_problem_display_solution(i)
+        st_p, p_type, disp = await asyncio.to_thread(
+            solver.handle_problem_display_solution, i
+        )
         if st_p != Status.OK:
             add_log(session_token, f"Задача #{i}: Ошибка ({st_p.name})")
             continue
 
         if p_type == "theory":
-            solver.handle_problem_solution(i)
-            add_log(session_token, f"Задача #{i} (theory): Прочитано и сдано")
+            st_th, _, msg_th = await asyncio.to_thread(
+                solver.handle_problem_solution, i
+            )
+            add_log(
+                session_token,
+                f"Задача #{i} (theory): {st_th.name}" + ("" if st_th == Status.OK else f" (Ответ: {msg_th})"),
+            )
         else:
-            st_res, _, msg = solver.handle_problem_solution(i, fake_timedelta=timedelta)
+            st_res, _, msg = await asyncio.to_thread(
+                solver.handle_problem_solution, i, timedelta
+            )
             add_log(session_token, f"Задача #{i} ({p_type}): {st_res.name} (Ответ: {msg})")
 
     add_log(session_token, "--- Пакетная отправка завершена ---")

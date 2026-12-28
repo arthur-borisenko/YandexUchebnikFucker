@@ -13,8 +13,8 @@ def get_problem_solvers() -> Dict[str, List[Type[BaseProblemSolver]]]:
     for cls in BaseProblemSolver.__subclasses__():
         if not inspect.isabstract(cls):
             supported_types = getattr(cls, "SUPPORTED_PROBLEM_TYPES", [])
-            for problem_type in supported_types:
-                # noinspection bad-argument-type
-                solvers.setdefault(problem_type, []).append(cls)
+            for problem_type in dict.fromkeys(supported_types):
+                if cls not in solvers.setdefault(problem_type, []):
+                    solvers[problem_type].append(cls)
 
     return solvers

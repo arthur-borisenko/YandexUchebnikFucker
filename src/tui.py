@@ -8,24 +8,33 @@ from main.util import Status
 def inputyesno(prompt):
     yes = {"y", "yes", "д", "да"}
     no = {"n", "no", "н", "нет"}
-    a = input(f"{prompt} [Y/N]: ").lower()
+    a = input(f"{prompt} [Y/N]: ").strip().lower()
     while a not in yes and a not in no:
-        a = input(f"{prompt} [Y/N]: ").lower()
+        a = input(f"{prompt} [Y/N]: ").strip().lower()
     return a in yes
+
+
+def _parse_int(a):
+    try:
+        return int(str(a).strip())
+    except (TypeError, ValueError):
+        return None
 
 
 def inputint(prompt, mi=None, ma=None):
     if mi is None or ma is None:
-        a = input(f"{prompt} (number): ").lower()
-        while not a.isdigit():
-            a = input(f"{prompt} (number): ").lower()
-    else:
-        if mi > ma:
-            raise ValueError("maximal value must be larger than minimal value")
-        a = input(f"{prompt} ({mi}-{ma}): ")
-        while not (a.isdigit() and int(a) >= mi and int(a) <= ma):
-            a = input(f"{prompt} ({mi}-{ma}): ")
-        return int(a)
+        # Раньше ветка без границ не делала return и возвращала None
+        # (из-за этого load_ids_fallback всегда получал aid=None).
+        a = _parse_int(input(f"{prompt} (number): "))
+        while a is None:
+            a = _parse_int(input(f"{prompt} (number): "))
+        return a
+    if mi > ma:
+        raise ValueError("maximal value must be larger than minimal value")
+    a = _parse_int(input(f"{prompt} ({mi}-{ma}): "))
+    while a is None or not (mi <= a <= ma):
+        a = _parse_int(input(f"{prompt} ({mi}-{ma}): "))
+    return int(a)
 
 
 def print_table(s):
@@ -42,12 +51,18 @@ def print_table(s):
         print(s)
         return
 
-    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    # Строки разной длины: раньше widths строился по первой строке, и
+    # короткая/длинная строка падала с IndexError.
+    ncols = max(len(row) for row in rows)
+    widths = [
+        max(len(row[i]) if i < len(row) else 0 for row in rows) for i in range(ncols)
+    ]
     sep = "┼".join("─" * (w + 2) for w in widths)
     print("┌" + "┬".join("─" * (w + 2) for w in widths) + "┐")
     for i, row in enumerate(rows):
+        padded = row + [""] * (ncols - len(row))
         print(
-            "│ " + " │ ".join(val.ljust(widths[j]) for j, val in enumerate(row)) + " │"
+            "│ " + " │ ".join(val.ljust(widths[j]) for j, val in enumerate(padded)) + " │"
         )
         if i < len(rows) - 1:
             print("├" + sep + "┤")
@@ -57,6 +72,9 @@ def print_table(s):
 def print_marker_solution(
     s: YandexUchebnik, problem_idx: int, text: str, send_by_default=False
 ):
+    if not text:
+        print(f"No solution text for problem {problem_idx}")
+        return
     SEP = "\t\n\r"
     tx = text.split(SEP)
     print(tx[0])
@@ -112,7 +130,10 @@ def print_problem(s: YandexUchebnik, problem_idx: int, send_by_default=False):
     elif p_type == "practice":
         print_marker_solution(s, problem_idx, disp, send_by_default)
     elif p_type == "coding":
-        print_coding_solution(s, problem_idx, send_by_default)
+        # Раньше сюда передавался только send_by_default: он попадал в
+        # параметр disp (печаталось True/False вместо кода), а флаг
+        # отправки всегда оставался False.
+        print_coding_solution(s, problem_idx, disp, send_by_default)
     else:
         print(disp)
         if send_by_default or inputyesno(f"Send solution for {problem_idx}"):
@@ -124,21 +145,25 @@ def print_problem(s: YandexUchebnik, problem_idx: int, send_by_default=False):
 
 
 def load_ids_fallback(cid):
-    a = "foo"
-    while not "education.yandex.ru" in a and not a.isdigit():
-        a = input(
-            f"Enter {'course' if cid is not None else 'assignment'} ID or task link: "
-        )
-        if not "education.yandex.ru" in a and not a.isdigit():
-            print("Must be yandex uchebnik link or integer")
+    # Ссылка без courses/<id>/assignments/<id> раньше роняла .group(1) на None.
+    while True:
+        what = "course" if cid is None else "assignment"
+        a = input(f"Enter {what} ID or task link: ").strip()
+        if "education.yandex.ru" in a:
+            c_m = re.search(r"courses/(\d+)", a)
+            a_m = re.search(r"assignments/(\d+)", a)
+            if c_m and a_m:
+                return Status.OK, c_m.group(1), a_m.group(1)
+            print("Link must contain courses/<id> and assignments/<id>")
+            continue
+        if a.isdigit():
+            break
+        print("Must be yandex uchebnik link or integer")
     if cid is None:
         cid = a
         aid = inputint("Assignment id:")
     else:
         aid = a
-    if "education.yandex.ru" in a:
-        cid = re.search(r"courses/(\d+)", a).group(1)
-        aid = re.search(r"assignments/(\d+)", a).group(1)
     return Status.OK, cid, aid
 
 
@@ -147,42 +172,29 @@ def ask_course_and_assignment(solver: YandexUchebnik):
     print(msg)
     if st != Status.OK:
         return st, None, None
-    print(f"Select course:")
+    if not courses:
+        print("No courses available.")
+        return Status.UNKNOWN_ERROR, None, None
+    print("Select course:")
     for i, c in enumerate(courses):
         print(f"{i + 1}:", "; ".join(map(lambda x: "=".join(map(str, x)), c.items())))
-    n = -1
-    valid = False
-    while not valid:
-        n = int(input(f"Enter course number(1-{len(courses)}): "))
-        if n > len(courses):
-            print(f"Course number out of range({n} > {len(courses)}).")
-        elif n < 1:
-            print("Course number out of range(must be at least 1).")
-        else:
-            valid = True
+    n = inputint("Enter course number", 1, len(courses))
     cid = courses[n - 1]["id"]
     st, assignments, msg = solver.get_lessons(cid)
     print(msg)
     if st != Status.OK:
         return st, cid, None
-    print(f"Select assignment:")
+    if not assignments:
+        print("No assignments available.")
+        return Status.UNKNOWN_ERROR, cid, None
+    print("Select assignment:")
     for i, a in enumerate(assignments):
         print(f"{i + 1}:", "; ".join(map(lambda x: "=".join(map(str, x)), a.items())))
-    n = -1
-    valid = False
-    while not valid:
-        n = int(input(f"Enter assignment number(1-{len(assignments)}): "))
-        if n > len(assignments):
-            print(f"Assignment number out of range({n} > {len(assignments)}).")
-        elif n < 1:
-            print("Assignment number out of range(must be at least 1).")
-        else:
-            valid = True
+    n = inputint("Enter assignment number", 1, len(assignments))
     return st, cid, assignments[n - 1]["id"]
 
 
 def main():
-    creds = None
     creds = {"login": input("Login: "), "code": input("School Code: ")}
     solver = YandexUchebnik(None, None, creds)
     st, name = solver.get_name()
@@ -197,18 +209,28 @@ def main():
         st, cid, aid = load_ids_fallback(cid)
     solver.cid = cid
     solver.aid = aid
-    cmd = input("Problem number or '*' for all: ")
+    cmd = input("Problem number or '*' for all: ").strip()
     if cmd == "*":
         st, problems = solver.get_problems()
+        if st != Status.OK:
+            print(f"Failed to load problems: {st.name}", file=sys.stderr)
+            return
         send_by_default = input(
             "Send problems by default? (y/n): "
         ).lower().strip() in {"y", "yes", "д", "да"}
         for i in range(1, len(problems) + 1):
             print_problem(solver, i, send_by_default)
     else:
-        print_problem(solver, int(cmd))
+        idx = _parse_int(cmd)
+        if idx is None:
+            print(f"Invalid problem number: {cmd!r}", file=sys.stderr)
+            return
+        print_problem(solver, idx)
     print("Done.")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (EOFError, KeyboardInterrupt):
+        print("\nInput finished.")
