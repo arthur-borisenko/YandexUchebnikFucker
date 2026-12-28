@@ -72,14 +72,14 @@ class LessonFamilyDiscovery:
         return (a.get("owner") == b.get("owner") and a.get("subject") is not None
                 and a.get("subject") == b.get("subject") and len(pa) == len(pb) and len(pa) > 2
                 and cls._stem(a.get("name")) == cls._stem(b.get("name"))
-                and pa[0].get("problem", {}).get("id") == pb[0].get("problem", {}).get("id")
-                and pa[-1].get("problem", {}).get("id") == pb[-1].get("problem", {}).get("id"))
+                and (pa[0].get("problem") or {}).get("id") == (pb[0].get("problem") or {}).get("id")
+                and (pa[-1].get("problem") or {}).get("id") == (pb[-1].get("problem") or {}).get("id"))
 
     def discover(self, active_lesson_id: int, slug: str | None) -> list[dict]:
         if self._family is not None:
             return self._family
         active = self.repository.fetch(active_lesson_id)
-        family = {int(active["id"]): active}
+        family = {int(active.get("id") or active_lesson_id): active}
         match = re.fullmatch(r"lesson-meta-(\d+)", str(slug or ""))
         if not match:
             self._family = list(family.values())
@@ -117,8 +117,12 @@ class ProblemMatcher:
 
     @staticmethod
     def _markers(problem: dict) -> list[dict]:
-        return [e["content"] for e in problem.get("markup", {}).get("layout", [])
-                if e.get("kind") == "marker"]
+        markers = []
+        for e in problem.get("markup", {}).get("layout", []) or []:
+            if isinstance(e, dict) and e.get("kind") == "marker":
+                content = e.get("content")
+                markers.append(content if isinstance(content, dict) else {})
+        return markers
 
     @staticmethod
     def _rid(obj: dict | None):
@@ -169,8 +173,12 @@ class ProblemMatcher:
     def match(self, student: dict, family: list[dict], position: int) -> dict:
         candidates = {}
         for lesson in family:
-            for index, item in enumerate(lesson.get("problems", []), 1):
+            for index, item in enumerate(lesson.get("problems", []) or [], 1):
+                if not isinstance(item, dict):
+                    continue
                 ref = item.get("problem") or {}
+                if not isinstance(ref, dict):
+                    continue
                 if not self._compatible(student, ref):
                     continue
                 # The public active template and the original lesson often contain the same problem.
@@ -318,6 +326,8 @@ class AnswerRemapper:
             raise TuringResolutionError("Отсутствуют варианты dragimage")
         # `answers` refers to choice.id, NOT choice.value. In slots 12/21 the latter
         # repeats (1/10/100), whereas the answers contain six distinct choice IDs.
+        if any(not isinstance(c, dict) for c in src_choices + dst_choices):
+            raise TuringResolutionError("Неверная структура вариантов dragimage")
         dst_by_resource = {ProblemMatcher._rid(c): c.get("id") for c in dst_choices}
         src_by_id = {c.get("id"): ProblemMatcher._rid(c) for c in src_choices}
         if (None in dst_by_resource or len(dst_by_resource) != len(dst_choices)

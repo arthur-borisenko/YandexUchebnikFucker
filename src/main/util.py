@@ -1,11 +1,17 @@
 import json
 import os
 import re
+import subprocess
+import sys
 import traceback
 from enum import Enum
 from typing import Optional
 
 import requests
+
+# Таймаут для всех запросов к Яндекс Учебнику: без него зависший ответ
+# сервера вешал вход/решение навсегда.
+REQUEST_TIMEOUT = 15
 
 
 class Status(Enum):
@@ -65,6 +71,43 @@ GEOBLOCK_MARKERS = (
 CSRF_COOKIE_NAMES = ("_csrf", "csrf_token", "csrf")
 
 
+def extract_window_data(html: str) -> Optional[dict]:
+    """Достаёт ``window._data`` (SSR-данные) из HTML страницы Яндекс Учебника.
+
+    Актуальная разметка: ``window._data={"basePath":...,"config":{...},"data":{...}}``.
+    В ``data`` лежат, в частности, ``getMe`` (профиль ученика с ``public_name``),
+    ``getStudentProfile``, ``getAssignedCourses`` и т.д.
+    """
+    if not html:
+        return None
+
+    match = re.search(r"window\._data\s*=\s*", html)
+    if not match:
+        return None
+    blob = html[match.end() :]
+    end = blob.find("</script>")
+    if end != -1:
+        blob = blob[:end]
+    blob = blob.strip()
+    # Реальная разметка может заканчиваться на "};" — json.loads это не съест.
+    if blob.endswith(";"):
+        blob = blob[:-1].strip()
+    try:
+        data = json.loads(blob)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        pass
+    # запасной вариант: обрезать всё после закрывающей скобки объекта
+    brace_end = blob.rfind("}")
+    if brace_end != -1:
+        try:
+            data = json.loads(blob[: brace_end + 1])
+            return data if isinstance(data, dict) else None
+        except Exception:
+            pass
+    return None
+
+
 def extract_sk(html: str) -> Optional[str]:
     """Достаёт sk (ключ сессии) из HTML страницы Яндекс Учебника.
 
@@ -74,23 +117,14 @@ def extract_sk(html: str) -> Optional[str]:
     if not html:
         return None
 
-    marker = "window._data="
-    idx = html.find(marker)
-    if idx != -1:
-        blob = html[idx + len(marker) :]
-        end = blob.find("</script>")
-        if end != -1:
-            blob = blob[:end]
-        try:
-            data = json.loads(blob)
-            sk = (data.get("config") or {}).get("sk")
-            if sk:
-                return str(sk)
-        except Exception:
-            pass
+    data = extract_window_data(html)
+    if data:
+        sk = (data.get("config") or {}).get("sk")
+        if sk:
+            return str(sk)
 
     # запасной вариант: sk может лежать прямо в разметке
-    match = re.search(r'"sk":"(.*?)"', html)
+    match = re.search(r'"sk"\s*:\s*"(.*?)"', html)
     if match:
         return match.group(1)
     return None
@@ -129,11 +163,21 @@ def _apply_proxy(session: requests.Session) -> Optional[str]:
     return proxy
 
 
+def _redact_proxy(proxy: str) -> str:
+    """Прячет пароль из proxy URL перед записью в лог/диагностику."""
+    return re.sub(r"(://[^:/@\s]+:)[^@/\s]+@", r"\1***@", proxy)
+
+
 def _get(
     session: requests.Session, url: str, headers: dict
 ) -> tuple[Optional[requests.Response], str]:
     try:
-        return session.get(url, headers=headers, allow_redirects=True), ""
+        return (
+            session.get(
+                url, headers=headers, allow_redirects=True, timeout=REQUEST_TIMEOUT
+            ),
+            "",
+        )
     except Exception as exc:
         return None, f"{url} -> ОШИБКА ЗАПРОСА: {exc}"
 
@@ -187,7 +231,7 @@ def login_with_creds(
         proxy = _apply_proxy(session)
         diag: list[str] = []
         if proxy:
-            diag.append(f"Прокси: {proxy}")
+            diag.append(f"Прокси: {_redact_proxy(proxy)}")
 
         # 1) обычные страницы входа
         sk, d1, geo = fetch_sk_from_pages(session, headers, PRIMARY_SK_URLS)
@@ -239,6 +283,7 @@ def login_with_creds(
             "https://education.yandex.ru/classroom/api/post-verify-school-code/",
             json={"schoolCode": sch_code, "sk": sk},
             headers=api_headers,
+            timeout=REQUEST_TIMEOUT,
         )
         diag.append(f"post-verify-school-code -> HTTP {v_res.status_code}")
         if v_res.status_code // 100 >= 4:
@@ -263,6 +308,7 @@ def login_with_creds(
             "https://education.yandex.ru/classroom/api/post-submit-student-login/",
             json={"studentLogin": username, "sk": sk},
             headers=api_headers,
+            timeout=REQUEST_TIMEOUT,
         )
         diag.append(f"post-submit-student-login -> HTTP {l_res.status_code}")
         if l_res.status_code // 100 >= 4:
@@ -284,16 +330,17 @@ def login_with_creds(
                 f"{sorted(c.name for c in session.cookies)}"
             )
             return Status.COOKIES_GENERATE_ERROR, "\n".join(diag)
-    except Exception as e:
+    except Exception:
         traceback.print_exc()
         return Status.UNKNOWN_ERROR, traceback.format_exc()
 
 
 def install_requests():
     try:
-        import requests
+        import requests  # noqa: F401
     except ImportError:
         print("Trying to install requests module.")
-        import pip
-
-        pip.main(["install", "requests"])
+        # pip.main() удалён в современных версиях pip — только subprocess.
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "requests"], check=False
+        )

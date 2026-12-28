@@ -66,9 +66,12 @@ def collect_src_modules(src_dir, entry_script_path):
     abs_src_dir = os.path.abspath(src_dir)
     abs_entry_path = os.path.abspath(entry_script_path)
 
-    # 1. Сначала собираем реальные файлы
+    # 1. Сначала собираем реальные файлы.
+    # Сортировка нужна для детерминированного bundle.py: порядок os.walk
+    # зависит от ФС, из-за чего пересборка без изменений давала другой файл.
     for root, dirs, files in os.walk(abs_src_dir):
-        for file in files:
+        dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+        for file in sorted(files):
             if not file.endswith(".py"):
                 continue
 

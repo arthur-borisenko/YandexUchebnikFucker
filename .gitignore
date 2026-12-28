@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+
+# Сессии WebUI: содержат логин и код школы в открытом виде (см. Readme.md)
+sessions/
+*.session.json

@@ -1,8 +1,21 @@
-import traceback
-from json import JSONDecodeError
-
 from main.solver.base import BaseProblemSolver
-from main.util import Status
+from main.util import REQUEST_TIMEOUT, Status
+
+
+def _error_messages(payload) -> list[str]:
+    """errors может быть списком строк или словарей — нормализуем в строки."""
+    if not isinstance(payload, dict):
+        return []
+    errors = payload.get("errors") or []
+    if not isinstance(errors, list):
+        return []
+    messages = []
+    for e in errors:
+        if isinstance(e, dict):
+            messages.append(str(e.get("message", "") or ""))
+        else:
+            messages.append(str(e))
+    return messages
 
 
 class WebProblemSolver(BaseProblemSolver):
@@ -19,6 +32,8 @@ class WebProblemSolver(BaseProblemSolver):
 
         readable_text = [
             f"--- {pane.get('name', 'file')} ---\n{pane.get('content', '')}"
+            if isinstance(pane, dict)
+            else f"--- file ---\n{pane}"
             for pane in answer_panes
         ]
         return Status.OK, "\n\n".join(readable_text)
@@ -32,9 +47,13 @@ class WebProblemSolver(BaseProblemSolver):
         if not answer_panes:
             return Status.SOLUTION_FAILURE_UNKNOWN_PROBLEM_TYPE, "Missing answer_panes"
 
+        clr_id = self._clr_id()
+        if clr_id is None:
+            return Status.NOT_INITIALIZED, "Нет getLatestCLessonResult.id"
+
         payload = {
             "lpl_id": self.get_problem_id(problem_idx),
-            "clr_id": self.data["data"]["getLatestCLessonResult"]["id"],
+            "clr_id": clr_id,
             "attempt": {
                 "answered": True,
                 "completed": True,
@@ -45,41 +64,56 @@ class WebProblemSolver(BaseProblemSolver):
                     }
                 },
             },
-            "sk": self.data["config"]["sk"],
+            "sk": self._sk(),
         }
 
         self.post_fake_timedelta(problem_idx, fake_timedelta)
 
-        resp = self.session.post(
-            "https://education.yandex.ru/classroom/api/v2/post-attempts/",
-            json=payload,
-        )
+        try:
+            resp = self.session.post(
+                "https://education.yandex.ru/classroom/api/v2/post-attempts/",
+                json=payload,
+                timeout=REQUEST_TIMEOUT,
+            )
+        except Exception as e:
+            return Status.UNKNOWN_ERROR, f"Ошибка запроса: {e}"
 
         if resp.status_code // 100 != 2:
             try:
                 response_data = resp.json()
-                if response_data.get("errors") and "attempt limit" in response_data[
-                    "errors"
-                ][0].get("message", ""):
+            except Exception:
+                response_data = None
+            if response_data is not None:
+                messages = _error_messages(response_data)
+                if any("attempt limit" in m.lower() for m in messages):
                     return (
                         Status.SOLUTION_FAILURE_ALREADY_SOLVED_OR_NO_ATTEMPTS,
                         resp.text,
                     )
                 print(resp.text)
-            except JSONDecodeError:
-                return Status.UNKNOWN_ERROR, f"{resp.text} - {traceback.format_exc()}"
-            except Exception:
-                return Status.UNKNOWN_ERROR, traceback.format_exc()
+            # Раньше здесь возвращался traceback.format_exc() вне except-блока
+            # (то есть "NoneType: None") вместо текста ответа сервера.
             return (
                 Status.UNKNOWN_ERROR,
-                f"Server responded with status code: {resp.status_code} - {resp.text}",
+                f"Server responded with status code: {resp.status_code} - {resp.text[:1000]}",
             )
 
-        resp_json = resp.json()
-        result_data = resp_json.get("attempt", {}).get("markers", {}).get("result", {})
+        try:
+            resp_json = resp.json() or {}
+        except Exception:
+            # 2xx без JSON: попытка принята, verdict проверить нечем.
+            return Status.OK, resp.text or "Solved successfully!"
+        result_data = (
+            resp_json.get("attempt", {}).get("markers", {}).get("result", {})
+            if isinstance(resp_json, dict)
+            else {}
+        )
+        if not isinstance(result_data, dict):
+            result_data = {}
 
         was_mist = any(
-            not item.get("answer_status", False) or item.get("mistake_count", 0) > 0
+            isinstance(item, dict)
+            and (not item.get("answer_status", False) or item.get("mistake_count", 0) > 0)
             for item in result_data.values()
         )
 

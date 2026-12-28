@@ -21,11 +21,11 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
 import io
 import json
 import logging
 import os
-import re
 import sys
 import threading
 import time
@@ -356,6 +356,7 @@ async function init(){
     if(!state.authenticated){showView("view-login");return;}
     $("statUser").innerText="👤 "+state.user_name;
     setLogs(state.log_entries||[]);
+    updateStatusBar(state.cid,state.aid,state.problems_count);
     if(state.aid){
       AppState.currentIdx=state.current_idx||1;
       AppState.problemsCount=state.problems_count;
@@ -587,20 +588,10 @@ CURRENT_SESSION: contextvars.ContextVar[str] = contextvars.ContextVar(
     "yuf_current_session", default=GLOBAL_SESSION
 )
 
-# Токен последней успешной авторизации. Нужен, потому что в webview/iframe
-# (например, превью на телефоне) cookies могут не сохраняться вовсе — тогда
-# единственный способ связать запросы с сессией это заголовок X-Session-Token,
-# который шлёт наш же фронтенд, либо этот «активный» токен по умолчанию.
-ACTIVE_TOKEN: str = GLOBAL_SESSION
-
-
-def resolve_token(
+def _presented_token(
     session_token: Optional[str] = None, request: Optional[Request] = None
-) -> str:
-    """Определяет токен сессии по запросу.
-
-    Порядок: заголовок X-Session-Token -> ?token= -> cookie -> активная сессия.
-    """
+) -> Optional[str]:
+    """Токен, явно предъявленный клиентом: заголовок -> ?token= -> cookie."""
     if request is not None:
         header_token = request.headers.get("X-Session-Token")
         if header_token:
@@ -608,7 +599,21 @@ def resolve_token(
         query_token = request.query_params.get("token")
         if query_token:
             return query_token
-    return session_token or ACTIVE_TOKEN or GLOBAL_SESSION
+    return session_token or None
+
+
+def resolve_token(
+    session_token: Optional[str] = None, request: Optional[Request] = None
+) -> str:
+    """Определяет токен сессии по запросу.
+
+    Раньше без предъявленного токена подставлялся «активный» токен
+    последнего залогинившегося пользователя — любой гость без cookie
+    получал доступ к чужой сессии. Теперь фолбэка нет: нет токена —
+    глобальная пустая сессия, а логин выпускает свежий uuid (см.
+    api_login; фронтенд сохраняет его и шлёт заголовком X-Session-Token).
+    """
+    return _presented_token(session_token, request) or GLOBAL_SESSION
 
 
 MAX_ENTRY_CHARS = 20000        # максимальная длина одной записи лога
@@ -670,7 +675,9 @@ class LogHub:
         for loop, queue in subs:
             try:
                 loop.call_soon_threadsafe(queue.put_nowait, entry)
-            except RuntimeError:  # цикл уже закрыт
+            except Exception:
+                # Цикл закрыт или очередь подписчика переполнена
+                # (asyncio.QueueFull) — не падаем из-за логов.
                 pass
         return entry
 
@@ -868,8 +875,10 @@ SOLVER_CACHE: dict[str, YandexUchebnik] = {}
 
 
 def get_session_file(token: str) -> str:
-    safe_token = re.sub(r"[^a-zA-Z0-9_-]", "", token)
-    return os.path.join(SESSIONS_DIR, f"{safe_token}.json")
+    # Хэш вместо очистки символов: пустой/«мусорный» токен раньше схлопывался
+    # в общий ".json". Имена файлов меняются — старые сессии залогинятся заново.
+    digest = hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+    return os.path.join(SESSIONS_DIR, f"{digest}.json")
 
 
 def load_state(token: str) -> dict:
@@ -903,8 +912,10 @@ def save_state(token: str, state: dict):
     # в файл сессии кладём только последние строки лога, чтобы он не разрастался
     state["logs"] = hub.format_lines(token)[-1000:]
     path = get_session_file(token)
-    with open(path, "w", encoding="utf-8") as f:
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, path)
 
 
 def get_solver(token: str, state: dict) -> Optional[YandexUchebnik]:
@@ -1007,7 +1018,9 @@ def log_traceback(token: str, exc: BaseException) -> str:
 def ok_response(payload: dict, token: str) -> JSONResponse:
     data = dict(payload)
     data.setdefault("ok", True)
-    data["log_entries"] = hub.get(token)
+    # Не тащим весь лог (до 4000 записей) в каждый ответ: фронтенд
+    # дедуплицирует по seq, а полный backlog отдаёт /api/state и SSE.
+    data["log_entries"] = hub.get(token)[-100:]
     resp = JSONResponse(content=data)
     resp.set_cookie(key="session_token", value=token, httponly=True, samesite="lax")
     return resp
@@ -1029,8 +1042,8 @@ def error_response(
         # (например, ответ сервера при COOKIES_GENERATE_ERROR)
         "msg": msg,
         "traceback": traceback_text,
-        "log_entries": hub.get(token),
-        "logs": hub.format_lines(token),
+        "log_entries": hub.get(token)[-100:],
+        "logs": hub.format_lines(token)[-100:],
     }
     if extra:
         data.update(extra)
@@ -1155,12 +1168,11 @@ async def api_login(
     request: Request,
     session_token: Optional[str] = Cookie(None),
 ):
-    global ACTIVE_TOKEN
-    # Не создаём «одноразовый» токен: если cookies не сохраняются (iframe,
-    # webview, приватный режим), такой токен был бы недостижим и все
-    # последующие запросы получали бы 401.
-    token = resolve_token(session_token, request)
-    ACTIVE_TOKEN = token
+    # Если клиент не предъявил токен (первый визит / cookies не сохраняются
+    # в webview) — выпускаем свежий uuid; фронтенд сохранит его в
+    # localStorage и будет слать заголовком X-Session-Token. Раньше вместо
+    # этого все такие клиенты делили одну «активную» сессию.
+    token = _presented_token(session_token, request) or str(uuid.uuid4())
     CURRENT_SESSION.set(token)
 
     creds = {"login": payload.login.strip(), "code": payload.code.strip()}
@@ -1169,7 +1181,7 @@ async def api_login(
         token,
         "INFO",
         "webui",
-        "Авторизация: логин=%s, код школы=%s" % (creds["login"], creds["code"]),
+        "Авторизация: логин=%s" % creds["login"],
     )
 
     try:
@@ -1211,15 +1223,12 @@ async def api_logout(
     response: Response,
     session_token: Optional[str] = Cookie(None),
 ):
-    global ACTIVE_TOKEN
     token = resolve_token(session_token, request)
     SOLVER_CACHE.pop(token, None)
     path = get_session_file(token)
     if os.path.exists(path):
         os.remove(path)
     hub.clear(token)
-    if ACTIVE_TOKEN == token:
-        ACTIVE_TOKEN = GLOBAL_SESSION
     response.delete_cookie("session_token")
     return {"status": "ok"}
 
@@ -1274,6 +1283,8 @@ async def api_select_course(
     save_state(token, state)
 
     solver = get_solver(token, state)
+    if not solver:
+        return error_response(401, "Сессия не найдена", token)
     try:
         (st, assignments, msg), _msgs = await call_solver(
             token, solver, "get_lessons", payload.cid
@@ -1310,9 +1321,10 @@ async def api_select_assignment(
     state = load_state(token)
     state["aid"] = payload.aid
     solver = get_solver(token, state)
-    if solver is not None:
-        solver.aid = payload.aid
-        solver.data = None
+    if not solver:
+        return error_response(401, "Сессия не найдена", token)
+    solver.aid = payload.aid
+    solver.data = None
 
     try:
         (st, problems), _msgs = await call_solver(token, solver, "get_problems")
@@ -1377,7 +1389,7 @@ async def api_get_problem(
             500, message, token, msg=yandex_msg, extra={"status": st_disp.name}
         )
 
-    content = raw_disp
+    content = raw_disp or ""
     if content.startswith("OK\n"):
         content = content[3:]
     if p_type == "practice":
@@ -1527,9 +1539,13 @@ async def api_update_status(
     token = resolve_token(session_token, request)
     CURRENT_SESSION.set(token)
     st = load_state(token)
-    idx = str(data.get("idx"))
+    # str(None) == "None" раньше проходил проверку `if idx` и засорял статусы.
+    try:
+        idx = str(int(data.get("idx")))
+    except (TypeError, ValueError):
+        idx = ""
     status = data.get("status")
-    if idx and status:
+    if idx and status in {"idle", "ok", "fail", "unsupported", "skipped"}:
         st["problem_statuses"][idx] = status
         save_state(token, st)
     return {"status": "ok"}

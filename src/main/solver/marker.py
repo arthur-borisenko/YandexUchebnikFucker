@@ -74,7 +74,7 @@ class MarkerProblemSolver(BaseProblemSolver):
         slug = self.data.get("data", {}).get("getCLessonRun", {}).get("meta", {}).get("slug")
         try:
             return self._turing.resolve(problem, int(problem_idx), int(lesson_id), slug)
-        except (TuringResolutionError, ValueError, TypeError) as exc:
+        except (TuringResolutionError, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
             self._last_answer_error = str(exc)
             logger.warning("Ответ для позиции %s не установлен: %s", problem_idx, exc)
             return {}
@@ -98,8 +98,10 @@ class MarkerProblemSolver(BaseProblemSolver):
         if not answers:
             return Status.UNKNOWN_ERROR, self._last_answer_error or "Ответы не найдены"
         texts, lines = [], []
-        for element in problem.get("markup", {}).get("layout", []):
-            content = element.get("content", {})
+        for element in problem.get("markup", {}).get("layout", []) or []:
+            if not isinstance(element, dict):
+                continue
+            content = element.get("content", {}) or {}
             if element.get("kind") == "text":
                 texts.append(self._clean_text(content.get("text")))
             elif element.get("kind") == "marker":
@@ -110,15 +112,25 @@ class MarkerProblemSolver(BaseProblemSolver):
                 kind = content.get("type")
                 options = content.get("options", {})
                 if kind == "choice":
-                    choices = options.get("choices", [])
-                    lines.append(" / ".join(self._clean_text(choices[i]) for i in ans))
+                    choices = options.get("choices", []) or []
+                    if isinstance(ans, int):
+                        ans = [ans]
+                    parts = []
+                    for i in ans if isinstance(ans, list) else []:
+                        if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(choices):
+                            parts.append(self._clean_text(choices[i]))
+                    lines.append(" / ".join(parts))
                 elif kind == "inline":
                     def substitute(match):
                         fid = match.group(1)
-                        field = options.get("inputs", {}).get(fid, {})
-                        value = ans.get(fid)
+                        field = (options.get("inputs") or {}).get(fid, {}) or {}
+                        value = ans.get(fid) if isinstance(ans, dict) else None
                         if field.get("type") == "choice":
-                            value = field.get("options", {}).get("choices", [])[value]
+                            choices = field.get("options", {}).get("choices", []) or []
+                            if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < len(choices):
+                                value = choices[value]
+                            else:
+                                value = ""
                         elif isinstance(value, list):
                             value = value[0] if value else ""
                         return self._clean_text(value)
@@ -135,9 +147,13 @@ class MarkerProblemSolver(BaseProblemSolver):
         return bool(mistakes), mistakes
 
     def _prepare_solution(self, answers, problem):
-        marker_types = {str(e["content"]["id"]): e["content"]["type"]
-                        for e in problem.get("markup", {}).get("layout", [])
-                        if e.get("kind") == "marker"}
+        marker_types = {}
+        for e in problem.get("markup", {}).get("layout", []) or []:
+            if not isinstance(e, dict) or e.get("kind") != "marker":
+                continue
+            content = e.get("content") or {}
+            if isinstance(content, dict) and content.get("id") is not None:
+                marker_types[str(content["id"])] = content.get("type")
         if not isinstance(answers, dict) or set(map(str, answers)) != set(marker_types):
             return Status.UNKNOWN_ERROR, False
         result = {}
@@ -161,10 +177,12 @@ class MarkerProblemSolver(BaseProblemSolver):
         return Status.OK, result
 
     def _send_solution(self, sol, problem_idx) -> tuple[Status, str]:
-        clr_id = self.data["data"]["getLatestCLessonResult"]["id"]
+        clr_id = self._clr_id()
+        if clr_id is None:
+            return Status.NOT_INITIALIZED, "Нет getLatestCLessonResult.id"
         data = {"clessonId": self.cid, "problemLinkId": self.get_problem_id(problem_idx),
                 "resultId": clr_id, "answered": True, "completed": True, "answer": sol,
-                "sk": self.data["config"]["sk"]}
+                "sk": self._sk()}
         # Never log data or response body: data contains a session key and personal results.
         logger.debug("Отправка решения для link ID %s", data["problemLinkId"])
         try:
